@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 import statsmodels.formula.api as smf
-from scipy.optimize import nnls
+from scipy.optimize import minimize
 from sklearn.linear_model import LogisticRegression
 
 
@@ -63,21 +63,27 @@ def regression_discontinuity(df, running, cutoff, outcome, bandwidth, treated_ab
     return {"effet": res.params["_d"], "ic_bas": lo, "ic_haut": hi, "p_value": res.pvalues["_d"], "n": len(d)}
 
 
+def _convex_weights(X, y):
+    """Poids positifs qui somment à 1 et reproduisent au mieux la zone traitée avant la campagne."""
+    k = X.shape[1]
+    res = minimize(lambda w: np.sum((y - X @ w) ** 2), np.full(k, 1 / k), method="SLSQP",
+                   bounds=[(0, 1)] * k, constraints=({"type": "eq", "fun": lambda w: w.sum() - 1},))
+    return res.x
+
+
 def synthetic_control(series, treated_unit, time, unit, value, first_post):
     """Une zone traitée, peu de zones témoins : on fabrique une « zone jumelle » pondérée qui suit la zone avant."""
     wide = series.pivot(index=time, columns=unit, values=value).sort_index()
     pre = wide.index < first_post
     donors = [c for c in wide.columns if c != treated_unit]
-    weights, _ = nnls(wide.loc[pre, donors].values, wide.loc[pre, treated_unit].values)
-    weights = weights / weights.sum() if weights.sum() > 0 else weights
+    weights = _convex_weights(wide.loc[pre, donors].values, wide.loc[pre, treated_unit].values)
     synth = wide[donors].values @ weights
     gap = wide[treated_unit].values - synth
     pre_rmse = np.sqrt(np.mean(gap[pre] ** 2))
     placebo = []
     for d in donors:
         others = [c for c in wide.columns if c not in (d, treated_unit)]
-        w, _ = nnls(wide.loc[pre, others].values, wide.loc[pre, d].values)
-        w = w / w.sum() if w.sum() > 0 else w
+        w = _convex_weights(wide.loc[pre, others].values, wide.loc[pre, d].values)
         g = wide[d].values - wide[others].values @ w
         rmse_pre = np.sqrt(np.mean(g[pre] ** 2))
         placebo.append(np.sqrt(np.mean(g[~pre] ** 2)) / max(rmse_pre, 1e-9))
