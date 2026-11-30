@@ -9,6 +9,10 @@ from copilot.did import event_study, suspicious_pre_periods, sensitivity
 from copilot.planning import sample_size_proportion, minimum_detectable_effect
 from adapters.maison_atlas import reveil_atlas, look_complet
 from copilot.targeting import uplift_scores, targeting_curve
+from copilot.methods_extra import (regression_adjusted, complier_effect, regression_discontinuity,
+                                   synthetic_control, counterfactual_series, propensity_weighting)
+from copilot.advisor import advise
+from adapters.maison_atlas import load_orders, LAUNCH
 
 st.set_page_config(page_title="Campaign Decision Copilot", layout="wide")
 NAVY, TEAL, CORAL, GREY = "#1F2A44", "#1B9AAA", "#E4572E", "#8A94A6"
@@ -33,6 +37,36 @@ def hillstrom_curve():
     m["treated"] = (m["segment"] == "Mens E-Mail").astype(int)
     feats = ["recency", "history", "mens", "womens", "zip_code", "newbie", "channel"]
     return targeting_curve(m, uplift_scores(m, feats, "treated", "visit"), "treated", "visit")
+
+
+@st.cache_data(show_spinner="Calcul du seuil des 120 jours…")
+def rdd_table():
+    orders, _ = load_orders("data/atlas")
+    last = orders[orders["date"] < LAUNCH].groupby("client_id")["date"].max()
+    rd = pd.DataFrame({"recency": (LAUNCH - last).dt.days})
+    win = orders[(orders["date"] >= LAUNCH) & (orders["date"] < LAUNCH + pd.Timedelta(days=30))]
+    rd["bought"] = rd.index.isin(win["client_id"]).astype(int)
+    return regression_discontinuity(rd.reset_index(), "recency", 120, "bought", 45)
+
+
+@st.cache_data(show_spinner="Préparation de la newsletter…")
+def newsletter_data():
+    orders, clients = load_orders("data/atlas")
+    start, launch, end = pd.Timestamp("2025-12-26"), pd.Timestamp("2026-02-20"), pd.Timestamp("2026-03-20")
+    opt = clients.set_index("client_id")["optin_email"]
+    o = orders[(orders["date"] >= start) & (orders["date"] < end)].copy()
+    o["optin"] = o["client_id"].map(opt)
+    daily = o.groupby(["date", "optin"])["revenue"].sum().unstack().fillna(0).div(opt.value_counts(), axis=1)
+    daily = daily.rename(columns={0: "non_abonnes", 1: "abonnes"}).reset_index()
+    nl = clients.copy()
+    sent = pd.read_csv("data/atlas/fact_contacts.csv").query("campagne_id == 'C0R'")["client_id"]
+    nl["recu"] = nl["client_id"].isin(sent).astype(int)
+    hist = orders[(orders["date"] < launch) & (orders["date"] >= launch - pd.Timedelta(days=365))]
+    hist = hist.groupby("client_id").agg(rev12=("revenue", "sum"), n12=("commande_id", "count"))
+    nl = nl.join(hist, on="client_id").fillna({"rev12": 0, "n12": 0})
+    nl["age"] = nl["age"].fillna(nl["age"].median())
+    nl["bought"] = nl["client_id"].isin(orders[(orders["date"] >= launch) & (orders["date"] < end)]["client_id"]).astype(int)
+    return nl, daily
 
 
 def fmt_mad(x):
@@ -64,7 +98,9 @@ st.caption("Mesurer l'effet réel d'une campagne, comprendre ce qu'elle a vraime
 
 case = st.sidebar.radio("Campagne à analyser",
                         ["Réveil Atlas : clients tirés au sort", "Look Complet : pilote régional",
-                         "Hillstrom : vraie campagne e-mail, 64 000 clients"])
+                         "Hillstrom : vraie campagne e-mail, 64 000 clients",
+                         "Newsletter Ramadan : sans groupe témoin",
+                         "Assistant : quelle méthode pour ma campagne ?"])
 st.sidebar.markdown("**Méthode choisie par l'outil**")
 
 if case.startswith("Réveil"):
@@ -100,6 +136,24 @@ if case.startswith("Réveil"):
         if w["remises_offertes"] > 0:
             msg += f", soit {fmt_mad(w['remises_perdues_en_aubaine'])} de remises données sans contrepartie"
         st.markdown(msg + ".")
+
+    with st.expander("Méthodes complémentaires : effet sur les ouvreurs, précision, seuil des 120 jours"):
+        bb = df[df["offer"].isin(["Offre B (livraison)", "Témoin"])].copy()
+        bb["assigned"] = (bb["offer"] != "Témoin").astype(int)
+        bb["ouvert"] = bb["ouvert"].fillna(0)
+        bb["age"] = bb["age"].fillna(bb["age"].median())
+        iv = complier_effect(bb, "converted", "assigned", "ouvert")
+        st.markdown(f"**Effet sur ceux qui ont ouvert l'e-mail (variable instrumentale)** : seuls "
+                    f"{100 * iv['taux_exposition']:.0f} % ont ouvert. Pour eux, l'offre B augmente l'achat de "
+                    f"**{100 * iv['effet_sur_exposes']:.0f} points** [{100 * iv['ic_bas']:.0f} ; {100 * iv['ic_haut']:.0f}]. "
+                    f"C'est ce que gagnerait une campagne qui serait ouverte par tous.")
+        an = regression_adjusted(bb, "margin", "assigned", ["recency_days", "orders_12m", "revenue_12m", "age"])
+        st.markdown(f"**Test ajusté (ANCOVA)** : marge en plus {an['effet']:.1f} MAD [{an['ic_bas']:.1f} ; "
+                    f"{an['ic_haut']:.1f}]. L'historique des clients endormis ne réduit pas l'incertitude ici.")
+        rd = rdd_table()
+        st.markdown(f"**Seuil des 120 jours (régression sur discontinuité)** : clients juste éligibles vs juste "
+                    f"non éligibles : {100 * rd['effet']:+.1f} points [{100 * rd['ic_bas']:.1f} ; {100 * rd['ic_haut']:.1f}], "
+                    f"sur {rd['n']} clients. Trop peu de clients autour du seuil pour conclure : le test A/B reste la référence.")
 
     st.subheader("4. Bilan et décision")
     cols = st.columns(2)
@@ -169,6 +223,47 @@ elif case.startswith("Hillstrom"):
     st.caption(f"Les 10 % de clients les plus réceptifs réagissent {top['effet_par_client'] / full['effet_par_client']:.1f} "
                f"fois plus que la moyenne.")
 
+elif case.startswith("Newsletter"):
+    st.sidebar.info("Tous les abonnés ont reçu la newsletter : pas de témoin tiré au sort → "
+                    "**série contrefactuelle** et **pondération par score de propension**.")
+    nl, daily = newsletter_data()
+    st.subheader("1. Que seraient devenues les ventes sans la newsletter ?")
+    cf = counterfactual_series(daily, "date", "abonnes", ["non_abonnes"], pd.Timestamp("2026-02-20"))
+    t = cf["trajectoire"]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=t["date"], y=t["reel"], name="Abonnés (réel)", line=dict(color=CORAL)))
+    fig.add_trace(go.Scatter(x=t["date"], y=t["prevu"], name="Prévu sans newsletter", line=dict(color=NAVY, dash="dash")))
+    fig.update_layout(height=320, plot_bgcolor="white", yaxis_title="CA par abonné (MAD / jour)", margin=dict(t=10, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+    st.markdown(f"Chiffre d'affaires en plus par abonné sur la campagne : **{cf['effet_cumule']:+.1f} MAD** "
+                f"[{cf['ic_bas']:.1f} ; {cf['ic_haut']:.1f}], soit {100 * cf['effet_relatif']:+.1f} %.")
+    if cf["r2_avant"] < 0.5:
+        st.warning(f"Le modèle n'explique que {100 * cf['r2_avant']:.0f} % des variations avant la campagne : "
+                   "le résultat est indicatif, pas une preuve. Pour la prochaine newsletter, garder 10 % d'abonnés en témoin.")
+    st.subheader("2. Abonnés contre non-abonnés : attention au biais de sélection")
+    ip = propensity_weighting(nl, "bought", "recu", ["age", "niveau_fidelite", "application_installee", "rev12", "n12", "canal_prefere"])
+    c1_, c2_ = st.columns(2)
+    c1_.metric("Comparaison naïve", f"{100 * ip['comparaison_naive']:+.1f} points")
+    c2_.metric("Après repondération (IPW)", f"{100 * ip['effet']:+.1f} points",
+               help=f"IC 95 % : {100 * ip['ic_bas']:.1f} à {100 * ip['ic_haut']:.1f}")
+    st.markdown("Les abonnés sont des clients plus engagés : ils achètent plus, newsletter ou pas. "
+                f"En comparant des clients semblables, l'effet réel est environ "
+                f"**{ip['comparaison_naive'] / ip['effet']:.0f} fois plus faible** que la comparaison naïve.")
+
+elif case.startswith("Assistant"):
+    st.subheader("Décrivez votre campagne")
+    rnd = st.radio("Les clients ont-ils été tirés au sort entre campagne et témoin ?", ["Oui", "Non"]) == "Oui"
+    zones = st.checkbox("Certaines zones (régions, magasins) n'ont pas eu la campagne")
+    nz = st.number_input("Nombre de zones touchées", 0, 50, 2) if zones else 0
+    seuil = st.checkbox("La cible est définie par un seuil (ancienneté, montant, âge…)")
+    expo = st.checkbox("On sait qui a réellement vu le message (ouverture, clic)")
+    untreated = st.checkbox("Des clients non exposés existent, sans tirage au sort") if not rnd else False
+    mmm = st.checkbox("Plusieurs canaux financés depuis au moins 2 ans (TV, digital, promo…)")
+    n = st.number_input("Nombre de clients concernés", 0, 10_000_000, 5000, step=1000)
+    st.subheader("Méthodes recommandées")
+    for key, name, why in advise(rnd, zones, nz, seuil, expo, untreated, mmm, n):
+        st.markdown(f"**{name}** : {why}")
+
 else:
     st.sidebar.info("Deux régions pilotes, sans tirage au sort → **différence de différences** entre villes.")
     panel = load_case("did")
@@ -229,6 +324,23 @@ else:
                               {"label": "Après (achats avancés ?)", **{k: pf[k] for k in ("effet", "ic_bas", "ic_haut")}}],
                              "Écart par client et par semaine, villes pilotes vs autres", "par semaine"),
                     use_container_width=True)
+
+    with st.expander("Contrôle synthétique : une « zone jumelle » des villes pilotes"):
+        pp = base_panel.copy()
+        pp["unit"] = pp["ville"].where(~pp["treated"], "Villes pilotes")
+        agg = pp.groupby(["unit", "week"]).apply(lambda g: (g[metric] * g["clients"]).sum() / g["clients"].sum(),
+                                                 include_groups=False).rename("v").reset_index()
+        sc = synthetic_control(agg, "Villes pilotes", "week", "unit", "v", start)
+        t = sc["trajectoire"]
+        f2 = go.Figure()
+        f2.add_trace(go.Scatter(x=t.index, y=t["reel"], name="Villes pilotes", line=dict(color=CORAL, width=3)))
+        f2.add_trace(go.Scatter(x=t.index, y=t["synthetique"], name="Zone jumelle", line=dict(color=NAVY, dash="dash")))
+        f2.add_vline(x=start - .5, line_color=GREY)
+        f2.update_layout(height=300, plot_bgcolor="white", margin=dict(t=10, b=10))
+        st.plotly_chart(f2, use_container_width=True)
+        poids = ", ".join(f"{k} {100 * v:.0f} %" for k, v in sc["poids"].items() if v > 0.01)
+        st.markdown(f"Zone jumelle : {poids}. Écart moyen après lancement : **{sc['ecart_moyen_apres']:+.1f}** par "
+                    f"client et par semaine ; seules {100 * sc['p_value_placebo']:.0f} % des villes témoins font un écart aussi grand.")
 
     st.subheader("4. Bilan et décision")
     rm = measure_did(panel[~panel["after"]], "ville", "week", "margin_per_client")
