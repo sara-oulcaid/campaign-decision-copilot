@@ -1,0 +1,241 @@
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from copilot import measure_ab, measure_did, campaign_economics, recommend
+from copilot.ab_test import check_split, check_balance
+from copilot.hidden_effects import windfall, pull_forward
+from copilot.did import event_study, suspicious_pre_periods, sensitivity
+from copilot.planning import sample_size_proportion, minimum_detectable_effect
+from adapters.maison_atlas import reveil_atlas, look_complet
+from copilot.targeting import uplift_scores, targeting_curve
+
+st.set_page_config(page_title="Campaign Decision Copilot", layout="wide")
+NAVY, TEAL, CORAL, GREY = "#1F2A44", "#1B9AAA", "#E4572E", "#8A94A6"
+
+
+@st.cache_data(show_spinner="Préparation des données…")
+def load_case(case):
+    if case == "ab":
+        return reveil_atlas("data/atlas")
+    return look_complet("data/atlas")[0]
+
+
+@st.cache_data(show_spinner="Chargement de Hillstrom…")
+def load_hillstrom():
+    return pd.read_csv("data/hillstrom.csv")
+
+
+@st.cache_data(show_spinner="Le modèle d'uplift apprend sur 42 000 clients…")
+def hillstrom_curve():
+    h = load_hillstrom()
+    m = h[h["segment"].isin(["Mens E-Mail", "No E-Mail"])].reset_index(drop=True)
+    m["treated"] = (m["segment"] == "Mens E-Mail").astype(int)
+    feats = ["recency", "history", "mens", "womens", "zip_code", "newbie", "channel"]
+    return targeting_curve(m, uplift_scores(m, feats, "treated", "visit"), "treated", "visit")
+
+
+def fmt_mad(x):
+    return f"{x:,.0f} MAD".replace(",", " ")
+
+
+def ci_chart(rows, title, unit):
+    fig = go.Figure()
+    for i, r in enumerate(rows):
+        fig.add_trace(go.Scatter(x=[r["effet"]], y=[r["label"]], mode="markers", marker=dict(size=12, color=TEAL),
+                                 error_x=dict(type="data", symmetric=False, array=[r["ic_haut"] - r["effet"]],
+                                              arrayminus=[r["effet"] - r["ic_bas"]], color=NAVY, thickness=2),
+                                 showlegend=False, hovertemplate=f"%{{x:.2f}} {unit}<extra></extra>"))
+    fig.add_vline(x=0, line_color=GREY, line_dash="dot")
+    fig.update_layout(title=title, height=110 + 60 * len(rows), margin=dict(l=10, r=10, t=40, b=10),
+                      xaxis_title=unit, plot_bgcolor="white")
+    return fig
+
+
+def decision_box(dec):
+    color = {"Étendre": "green", "Arrêter": "red"}.get(dec["decision"].split()[0], "orange")
+    st.markdown(f"### :{color}[{dec['decision']}]")
+    for r in dec["raisons"]:
+        st.markdown(f"- {r}")
+
+
+st.title("Campaign Decision Copilot")
+st.caption("Mesurer l'effet réel d'une campagne, comprendre ce qu'elle a vraiment rapporté, décider de la suite.")
+
+case = st.sidebar.radio("Campagne à analyser",
+                        ["Réveil Atlas : clients tirés au sort", "Look Complet : pilote régional",
+                         "Hillstrom : vraie campagne e-mail, 64 000 clients"])
+st.sidebar.markdown("**Méthode choisie par l'outil**")
+
+if case.startswith("Réveil"):
+    st.sidebar.info("Les clients ont été tirés au sort entre offres et témoin → **test A/B**.")
+    df = load_case("ab")
+    budget = st.sidebar.number_input("Budget de création (MAD)", value=25000, step=1000)
+
+    st.subheader("1. Le test est-il fiable ?")
+    split = check_split(df, "offer", {"Offre A (-20 %)": .4, "Offre B (livraison)": .4, "Témoin": .2})
+    bal = check_balance(df.dropna(subset=["age"]), "offer", "Témoin", ["age", "recency_days", "orders_12m"])
+    c1, c2 = st.columns(2)
+    c1.metric("Répartition 40 / 40 / 20 respectée", "Oui" if not split["alerte"] else "Non",
+              help=f"Test du khi-deux, p = {split['p_value']:.2f}")
+    c2.metric("Groupes comparables avant la campagne", "Oui" if not bal["desequilibre"].any() else "Non",
+              help="Écart standardisé < 0,1 sur l'âge, l'ancienneté du dernier achat et le nombre de commandes")
+
+    st.subheader("2. Quel est l'effet réel ?")
+    res = measure_ab(df, "offer", "Témoin")
+    conv = res[res["indicateur"] == "taux de conversion"]
+    marg = res[res["indicateur"] == "margin par client"]
+    a, b = st.columns(2)
+    a.plotly_chart(ci_chart([{"label": r.groupe, "effet": 100 * r.effet, "ic_bas": 100 * r.ic_bas,
+                              "ic_haut": 100 * r.ic_haut} for r in conv.itertuples()],
+                            "Acheteurs en plus par rapport au témoin", "points"), use_container_width=True)
+    b.plotly_chart(ci_chart([{"label": r.groupe, "effet": r.effet, "ic_bas": r.ic_bas, "ic_haut": r.ic_haut}
+                             for r in marg.itertuples()],
+                            "Marge en plus par client (retours déduits)", "MAD"), use_container_width=True)
+
+    st.subheader("3. Ce que la mesure classique ne montre pas")
+    for offer in ["Offre A (-20 %)", "Offre B (livraison)"]:
+        w = windfall(df, "offer", offer, "Témoin", discount="discount")
+        msg = (f"**{offer}** : {100 * w['part_acheteurs_aubaine']:.0f} % des acheteurs auraient acheté sans la campagne")
+        if w["remises_offertes"] > 0:
+            msg += f", soit {fmt_mad(w['remises_perdues_en_aubaine'])} de remises données sans contrepartie"
+        st.markdown(msg + ".")
+
+    st.subheader("4. Bilan et décision")
+    cols = st.columns(2)
+    for col, offer in zip(cols, ["Offre A (-20 %)", "Offre B (livraison)"]):
+        g = df[df["offer"] == offer]
+        m = marg[marg["groupe"] == offer].iloc[0]
+        eco = campaign_economics(m.effet, m.ic_bas, m.ic_haut, len(g), g["contact_cost"].sum(), budget / 2)
+        with col:
+            st.markdown(f"#### {offer}")
+            st.metric("Bilan net sur la marge", fmt_mad(eco["bilan_net"]),
+                      help=f"Fourchette à 95 % : {fmt_mad(eco['bilan_bas'])} à {fmt_mad(eco['bilan_haut'])}")
+            st.caption(f"Fourchette : {fmt_mad(eco['bilan_bas'])} à {fmt_mad(eco['bilan_haut'])}")
+            decision_box(recommend(conv[conv["groupe"] == offer].iloc[0], eco))
+
+    st.subheader("5. Préparer le prochain test")
+    base = df[df["offer"] == "Témoin"]["converted"].mean()
+    mde = minimum_detectable_effect(base, 2025, 1010)
+    target = st.slider("Hausse minimale à détecter (points)", 0.5, 5.0, 2.0, 0.5)
+    ss = sample_size_proportion(base, target / 100, control_share=0.2)
+    st.markdown(f"Ce test pouvait détecter un effet d'au moins **{100 * mde:.1f} points**. "
+                f"Pour détecter **{target:.1f} points** avec 20 % de témoin, il faut **{ss['total']:,} clients**"
+                f" ({ss['traites']:,} contactés, {ss['temoins']:,} témoins).".replace(",", " "))
+
+elif case.startswith("Hillstrom"):
+    st.sidebar.info("Vraie campagne d'un distributeur américain : 64 000 clients tirés au sort → **test A/B**, "
+                    "puis **ciblage par uplift**.")
+    h = load_hillstrom()
+    st.subheader("1. Effet de chaque e-mail")
+    res = measure_ab(h, "segment", "No E-Mail", converted="visit", value_cols=("spend",))
+    vis = res[res["indicateur"] == "taux de conversion"]
+    st.plotly_chart(ci_chart([{"label": r.groupe, "effet": 100 * r.effet, "ic_bas": 100 * r.ic_bas,
+                               "ic_haut": 100 * r.ic_haut} for r in vis.itertuples()],
+                             "Visites du site en plus par rapport au groupe sans e-mail", "points"),
+                    use_container_width=True)
+
+    st.subheader("2. Qui cibler ?")
+    st.markdown("Un modèle prédit, client par client, combien l'e-mail Homme augmente sa probabilité de visite. "
+                "On contacte d'abord les clients les plus réceptifs.")
+    curve = hillstrom_curve()
+    value = st.sidebar.number_input("Valeur d'une visite (USD)", value=3.0, step=0.5)
+    cost = st.sidebar.number_input("Coût d'un e-mail (USD)", value=0.10, step=0.05)
+    curve["net"] = curve["gain_total"] * value - cost * curve["clients"]
+    curve["net_hasard"] = curve["gain_si_hasard"] * value - cost * curve["clients"]
+    best = curve.loc[curve["net"].idxmax()]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=100 * curve["part_ciblee"], y=curve["net"], name="Ciblage par le modèle",
+                             line=dict(color=TEAL, width=3)))
+    fig.add_trace(go.Scatter(x=100 * curve["part_ciblee"], y=curve["net_hasard"], name="Clients pris au hasard",
+                             line=dict(color=GREY, dash="dash")))
+    fig.add_trace(go.Scatter(x=[100 * best["part_ciblee"]], y=[best["net"]], mode="markers",
+                             marker=dict(size=13, color=CORAL), name="Meilleur ciblage"))
+    fig.update_layout(height=360, plot_bgcolor="white", xaxis_title="% de clients contactés",
+                      yaxis_title="Gain net (USD)", margin=dict(t=20, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+    full = curve.iloc[-1]
+    half = curve.iloc[(curve["part_ciblee"] - 0.5).abs().idxmin()]
+    marginal = (full["gain_total"] - half["gain_total"]) / (full["clients"] - half["clients"])
+    if best["part_ciblee"] < 0.99:
+        st.markdown(f"Contacter les **{100 * best['part_ciblee']:.0f} %** les plus réceptifs rapporte "
+                    f"**{best['net']:,.0f} USD**, contre **{full['net']:,.0f} USD** en contactant tout le monde, "
+                    f"avec {100 * (1 - best['part_ciblee']):.0f} % d'e-mails en moins.".replace(",", " "))
+    else:
+        st.markdown(f"À ce coût, **contacter tout le monde reste le plus rentable** : même les clients les moins "
+                    f"réceptifs rapportent plus que leur e-mail ne coûte. Le ciblage devient rentable dès que le coût "
+                    f"d'un contact dépasse environ **{value * marginal:.2f} USD** (SMS, courrier, remise).")
+    top = curve.iloc[(curve["part_ciblee"] - 0.1).abs().idxmin()]
+    st.caption(f"Les 10 % de clients les plus réceptifs réagissent {top['effet_par_client'] / full['effet_par_client']:.1f} "
+               f"fois plus que la moyenne.")
+
+else:
+    st.sidebar.info("Deux régions pilotes, sans tirage au sort → **différence de différences** entre villes.")
+    panel = load_case("did")
+    budget = st.sidebar.number_input("Budget de la campagne (MAD)", value=60000, step=1000)
+    weeks = int(panel["post"].sum() / panel["ville"].nunique())
+
+    st.subheader("1. Évolution des villes pilotes et des autres")
+    metric = st.selectbox("Indicateur", ["margin_per_client", "revenue_per_client", "orders_per_client"],
+                          format_func={"margin_per_client": "Marge par client actif",
+                                       "revenue_per_client": "Chiffre d'affaires par client actif",
+                                       "orders_per_client": "Commandes par client actif"}.get)
+    trend = panel.groupby(["week", "treated"]).apply(lambda g: (g[metric] * g["clients"]).sum() / g["clients"].sum(),
+                                                     include_groups=False).unstack()
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=trend.index, y=trend[True], name="Villes pilotes", line=dict(color=CORAL, width=3)))
+    fig.add_trace(go.Scatter(x=trend.index, y=trend[False], name="Autres villes", line=dict(color=NAVY, width=3)))
+    start = panel.loc[panel["post"], "week"].min()
+    fig.add_vrect(x0=start - .5, x1=start + weeks - .5, fillcolor=TEAL, opacity=.12, line_width=0,
+                  annotation_text="Campagne", annotation_position="top left")
+    fig.update_layout(height=340, plot_bgcolor="white", xaxis_title="Semaine", margin=dict(t=20, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+
+    base_panel = panel[~panel["after"]]
+    r = measure_did(base_panel, "ville", "week", metric)
+    st.subheader("2. Le résultat est-il fiable ?")
+    study = event_study(base_panel, "ville", "week", metric)
+    flagged = suspicious_pre_periods(study)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=study["periode"], y=study["ecart"], mode="markers+lines", line=dict(color=TEAL),
+                             error_y=dict(type="data", symmetric=False, array=study["ic_haut"] - study["ecart"],
+                                          arrayminus=study["ecart"] - study["ic_bas"], color=GREY),
+                             showlegend=False))
+    for f in flagged:
+        fig.add_annotation(x=f, y=study.set_index("periode").loc[f, "ecart"], text="Semaine suspecte",
+                           showarrow=True, arrowcolor=CORAL, font=dict(color=CORAL))
+    fig.add_hline(y=0, line_color=GREY, line_dash="dot")
+    fig.add_vline(x=start - .5, line_color=NAVY)
+    fig.update_layout(title="Écart villes pilotes − autres villes, semaine par semaine", height=320,
+                      plot_bgcolor="white", xaxis_title="Semaine", margin=dict(t=40, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+    if flagged:
+        sens = sensitivity(base_panel, "ville", "week", metric, flagged)
+        a, b_ = sens["avec"], sens["sans"]
+        same_sign = (a["ic_bas"] > 0) == (b_["ic_bas"] > 0) and (a["ic_haut"] < 0) == (b_["ic_haut"] < 0)
+        st.warning(f"Semaine {', '.join(map(str, flagged))} : écart inhabituel juste avant le lancement "
+                   f"(événement local, rentrée ?). Mesure refaite sans cette semaine : "
+                   f"{a['effet']:.1f} → {b_['effet']:.1f} par client et par semaine. "
+                   + ("La conclusion ne change pas." if same_sign else "La conclusion change : prudence."))
+    c1, c2 = st.columns(2)
+    c1.metric("Tendances parallèles avant la campagne", "Oui" if not r["tendances_paralleles"]["alerte"] else "Non",
+              help=f"p = {r['tendances_paralleles']['p_value']:.2f}")
+    c2.metric("Test placebo (fausse campagne)", "Aucun effet fictif" if not r["placebo"]["alerte"] else "Effet fictif détecté",
+              help=f"p = {r['placebo']['p_value']:.2f}")
+
+    st.subheader("3. Effet de la campagne, puis après la campagne")
+    pf = pull_forward(panel, "ville", "week", metric, "treated", "post", "after")
+    st.plotly_chart(ci_chart([{"label": "Pendant la campagne", **{k: r[k] for k in ("effet", "ic_bas", "ic_haut")}},
+                              {"label": "Après (achats avancés ?)", **{k: pf[k] for k in ("effet", "ic_bas", "ic_haut")}}],
+                             "Écart par client et par semaine, villes pilotes vs autres", "par semaine"),
+                    use_container_width=True)
+
+    st.subheader("4. Bilan et décision")
+    rm = measure_did(panel[~panel["after"]], "ville", "week", "margin_per_client")
+    n_clients = int(panel.loc[panel["treated"]].groupby("ville")["clients"].first().sum())
+    eco = campaign_economics(rm["effet"] * weeks, rm["ic_bas"] * weeks, rm["ic_haut"] * weeks, n_clients, 0, budget)
+    st.metric("Bilan net sur la marge", fmt_mad(eco["bilan_net"]))
+    st.caption(f"Fourchette : {fmt_mad(eco['bilan_bas'])} à {fmt_mad(eco['bilan_haut'])} · {n_clients} clients actifs touchés")
+    alerts = [m for m, flag in [("Les tendances avant campagne divergent.", rm["tendances_paralleles"]["alerte"]),
+                                ("Le test placebo trouve un effet fictif.", rm["placebo"]["alerte"])] if flag]
+    decision_box(recommend(None, eco, alerts))
