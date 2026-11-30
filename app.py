@@ -142,8 +142,10 @@ if case.startswith("Importer"):
     ex = st.selectbox("… ou un fichier d'exemple", list(examples), index=1)
     if up is not None:
         data = pd.read_excel(up) if up.name.endswith("xlsx") else pd.read_csv(up)
+        source = up.name
     elif examples[ex]:
         data = pd.read_csv(examples[ex])
+        source = ex
     else:
         st.stop()
     st.dataframe(data.head(), use_container_width=True)
@@ -157,7 +159,8 @@ if case.startswith("Importer"):
     cols = ["—"] + list(data.columns)
     m, grid = {}, st.columns(4)
     for i, (role, label) in enumerate(roles.items()):
-        pick = grid[i % 4].selectbox(label, cols, index=cols.index(guess[role]) if role in guess else 0, key=role)
+        pick = grid[i % 4].selectbox(label, cols, index=cols.index(guess[role]) if role in guess else 0,
+                                   key=f"{role}|{source}")
         if pick != "—":
             m[role] = pick
     if not (m.get("group") or m.get("exposed")):
@@ -166,12 +169,13 @@ if case.startswith("Importer"):
     others = [c for c in data.columns if c not in m.values() and pd.api.types.is_numeric_dtype(data[c])
               and data[c].nunique() > 2]
     covs = st.multiselect("Caractéristiques des clients avant la campagne (pour vérifier ou corriger)", others,
-                          default=others[:4])
+                          default=others[:4], key=f"covs|{source}")
 
     st.subheader("3. Ce que l'outil reconnaît")
     design = detect_design(data, m)
     if design["situation"] == "clients":
-        randomized = st.radio("Les groupes ont-ils été tirés au sort ?", ["Oui", "Non", "Je ne sais pas"]) != "Non"
+        randomized = st.radio("Les groupes ont-ils été tirés au sort ?", ["Oui", "Non", "Je ne sais pas"],
+                              key=f"rnd|{source}") != "Non"
         m["randomized"] = randomized
         design = detect_design(data, m)
     names = {"ab": "Test A/B", "ipw": "Score de propension", "did": "Différence de différences",
