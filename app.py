@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -16,7 +18,10 @@ from copilot.auto import guess_columns, detect_design, run as auto_run
 from adapters.maison_atlas import load_orders, LAUNCH
 
 st.set_page_config(page_title="Campaign Decision Copilot", layout="wide")
-NAVY, TEAL, CORAL, GREY = "#1F2A44", "#1B9AAA", "#E4572E", "#8A94A6"
+NAVY, TEAL, CORAL, GREY = "#0A3D5C", "#105B85", "#9FBD41", "#9AA5AD"
+
+
+ATLAS_AVAILABLE = Path("data/atlas/fact_commandes.csv").exists()
 
 
 @st.cache_data(show_spinner="Préparation des données…")
@@ -77,13 +82,14 @@ def fmt_mad(x):
 def ci_chart(rows, title, unit):
     fig = go.Figure()
     for i, r in enumerate(rows):
-        fig.add_trace(go.Scatter(x=[r["effet"]], y=[r["label"]], mode="markers", marker=dict(size=12, color=TEAL),
+        fig.add_trace(go.Scatter(x=[r["effet"]], y=[r["label"]], mode="markers", marker=dict(size=12, color=CORAL, line=dict(color=TEAL, width=2)),
                                  error_x=dict(type="data", symmetric=False, array=[r["ic_haut"] - r["effet"]],
                                               arrayminus=[r["effet"] - r["ic_bas"]], color=NAVY, thickness=2),
                                  showlegend=False, hovertemplate=f"%{{x:.2f}} {unit}<extra></extra>"))
     fig.add_vline(x=0, line_color=GREY, line_dash="dot")
-    fig.update_layout(title=title, height=110 + 60 * len(rows), margin=dict(l=10, r=10, t=40, b=10),
-                      xaxis_title=unit, plot_bgcolor="white")
+    fig.update_layout(title=dict(text=title, font=dict(color=NAVY, size=15)), height=110 + 60 * len(rows),
+                      margin=dict(l=10, r=10, t=40, b=10), xaxis_title=unit, plot_bgcolor="white",
+                      font=dict(family="Inter, sans-serif", color=NAVY))
     return fig
 
 
@@ -94,8 +100,28 @@ def decision_box(dec):
         st.markdown(f"- {r}")
 
 
-st.title("Campaign Decision Copilot")
-st.caption("Mesurer l'effet réel d'une campagne, comprendre ce qu'elle a vraiment rapporté, décider de la suite.")
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+html, body, [class*="css"], .stMarkdown, .stMetric, button, input, select { font-family: 'Inter', sans-serif; }
+.block-container { padding-top: 0 !important; max-width: 1250px; }
+header[data-testid="stHeader"] { background: transparent; }
+.ma-banner { background: #105B85; color: #fff; margin: 0 -4rem 1.6rem -4rem; padding: 1.6rem 4rem 1.3rem 4rem; }
+.ma-banner h1 { color: #fff; font-size: 2rem; font-weight: 700; margin: 0; padding: 0; }
+.ma-banner p { color: #DCE8F0; margin: .25rem 0 0 0; font-size: 1rem; }
+h2, h3 { color: #0A3D5C !important; font-weight: 600 !important; }
+[data-testid="stMetric"] { background: #fff; border-radius: 10px; border-top: 4px solid #105B85;
+  padding: .9rem 1.1rem; box-shadow: 0 1px 3px rgba(10,61,92,.08); }
+[data-testid="stMetricValue"] { color: #105B85; font-weight: 700; }
+[data-testid="stPlotlyChart"], [data-testid="stDataFrame"] { background: #fff; border-radius: 10px;
+  padding: .6rem; box-shadow: 0 1px 3px rgba(10,61,92,.08); }
+[data-testid="stSidebar"] { background: #fff; border-right: 1px solid #E3E8EC; }
+[data-testid="stSidebar"] [data-testid="stAlert"] { background: #EAF1F6; color: #0A3D5C; }
+.ma-foot { color: #9AA5AD; font-size: .8rem; margin-top: 2rem; }
+</style>
+<div class="ma-banner"><h1>Campaign Decision Copilot</h1>
+<p>Mesurer l'effet réel d'une campagne · comprendre ce qu'elle a vraiment rapporté · décider de la suite</p></div>
+""", unsafe_allow_html=True)
 
 case = st.sidebar.radio("Campagne à analyser",
                         ["Importer mes données",
@@ -113,7 +139,7 @@ if case.startswith("Importer"):
                 "Exemple : ventes quotidiennes sans témoin (newsletter)": "data/exemple_serie.csv",
                 "Exemple : vraie campagne e-mail (Hillstrom)": "data/hillstrom.csv"}
     up = st.file_uploader("Fichier CSV ou Excel", type=["csv", "xlsx"])
-    ex = st.selectbox("… ou un fichier d'exemple", list(examples))
+    ex = st.selectbox("… ou un fichier d'exemple", list(examples), index=1)
     if up is not None:
         data = pd.read_excel(up) if up.name.endswith("xlsx") else pd.read_csv(up)
     elif examples[ex]:
@@ -206,6 +232,10 @@ if case.startswith("Importer"):
             st.error("Un événement a eu lieu pendant la campagne : sans groupe de comparaison, impossible de séparer "
                      "son effet de celui de la campagne. Ajoutez une série non touchée (clients non abonnés, autre "
                      "région) ou gardez un groupe témoin la prochaine fois.")
+
+elif not case.startswith(("Hillstrom", "Assistant")) and not ATLAS_AVAILABLE:
+    st.info("Cette page utilise la base Maison Atlas du cours (ESITH), qui n'est pas publiée. "
+            "Utilisez « Importer mes données » avec les fichiers d'exemple, ou la page Hillstrom.")
 
 elif case.startswith("Réveil"):
     st.sidebar.info("Les clients ont été tirés au sort entre offres et témoin → **test A/B**.")
@@ -455,3 +485,7 @@ else:
     alerts = [m for m, flag in [("Les tendances avant campagne divergent.", rm["tendances_paralleles"]["alerte"]),
                                 ("Le test placebo trouve un effet fictif.", rm["placebo"]["alerte"])] if flag]
     decision_box(recommend(None, eco, alerts))
+
+st.markdown('<div class="ma-foot">Sara Oulcaid · Campaign Decision Copilot · méthodes : test A/B, ANCOVA, variable instrumentale, '
+            'différence de différences, contrôle synthétique, discontinuité, score de propension, série contrefactuelle, uplift</div>',
+            unsafe_allow_html=True)
