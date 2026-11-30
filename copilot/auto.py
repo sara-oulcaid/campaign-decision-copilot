@@ -13,10 +13,10 @@ CONTROL_WORDS = {"temoin", "témoin", "control", "controle", "contrôle", "no e-
 
 HINTS = {
     "date": r"date|jour|day|week|semaine|mois|month|period",
-    "zone": r"zone|region|région|ville|city|store|magasin|geo|dma|pays|country",
+    "zone": r"zone|region|région|ville|city|store|magasin|geo|dma|pays|country|market|marche|marché|location|outlet|agence|branch",
     "group": r"group|groupe|segment|arm|variant|offre|offer|cell|bras|traitement|treatment",
     "exposed": r"expos|recu|reçu|contact|sent|envoy|treated|traite|campagne|campaign|promo",
-    "converted": r"achat|achet|convers|bought|purchase|visit|conversion",
+    "converted": r"achat|achet|conver|bought|purchase|visit|retention|retenu",
     "revenue": r"revenue|ca\b|chiffre|spend|sales|vente|montant|amount",
     "margin": r"marge|margin|profit",
     "opened": r"ouvert|open|clic|click",
@@ -45,16 +45,35 @@ def guess_columns(df):
 
 
 def _find_group_column(df):
-    """La colonne de groupe a peu de valeurs, dont une qui ressemble à « témoin »."""
+    """La colonne de groupe : peu de valeurs distinctes, beaucoup de lignes par valeur, pas un résultat."""
+    outcome = re.compile(HINTS["converted"] + "|" + HINTS["revenue"] + "|" + HINTS["margin"] + "|" + HINTS["opened"], re.I)
     candidates = []
     for c in df.columns:
         n = df[c].nunique()
-        if 2 <= n <= 8:
-            vals = df[c].dropna().unique()
-            if any(_is_control(v) for v in vals):
-                score = 2 if re.search(HINTS["group"] + "|" + HINTS["exposed"], str(c), re.I) else 1
-                candidates.append((score, c))
-    return max(candidates)[1] if candidates else None
+        if not 2 <= n <= 8 or outcome.search(str(c)) or df[c].value_counts().min() < 20:
+            continue
+        score = 0
+        if any(_is_control(v) for v in df[c].dropna().unique()):
+            score += 3
+        if re.search(HINTS["group"] + "|" + HINTS["exposed"], str(c), re.I):
+            score += 2
+        if not pd.api.types.is_numeric_dtype(df[c]):
+            score += 1
+        if score:
+            candidates.append((score, -n, c))
+    return max(candidates)[2] if candidates else None
+
+
+def guess_control(df, group_col):
+    """Le témoin : une valeur qui en a le nom, sinon un groupe nettement plus petit que les autres."""
+    values = df[group_col].dropna().unique()
+    named = [v for v in values if _is_control(v)]
+    if named:
+        return named[0], "nom"
+    shares = df[group_col].value_counts(normalize=True)
+    if len(shares) >= 2 and shares.iloc[-1] < 0.6 * shares.iloc[-2]:
+        return shares.index[-1], "taille"
+    return None, None
 
 
 def _is_date_like(s):
@@ -85,18 +104,32 @@ def detect_design(df, m):
             extra = ["synth"] if n_t <= 3 else []
             reasons.append("Des zones n'ont jamais eu la campagne : on compare les évolutions (différence de différences).")
             return {"situation": "zones", "principale": "did", "complements": ["event"] + extra, "raisons": reasons}
+        offers = df[flag].dropna().unique()
+        if len(offers) >= 2 and not pd.api.types.is_bool_dtype(df[flag]) and \
+                df.groupby(m["zone"])[flag].nunique().max() == 1 and not set(map(str, offers)) <= {"0", "1"}:
+            reasons.append(f"Chaque zone a reçu une offre différente ({', '.join(map(str, offers))}) : "
+                           "on compare les offres entre zones, à période égale.")
+            return {"situation": "zones", "principale": "offres", "complements": [], "raisons": reasons}
         reasons.append("Toutes les zones ont eu la campagne : on prédit ce qui se serait passé sans elle.")
         return {"situation": "serie", "principale": "its", "complements": [], "raisons": reasons}
 
     g = m.get("group") or m.get("exposed")
     values = df[g].dropna().unique()
-    controls = [v for v in values if _is_control(v)]
     reasons.append(f"Une ligne par client, colonne « {g} » avec {len(values)} valeurs : {', '.join(map(str, values[:6]))}.")
-    if controls and m.get("randomized", True):
-        reasons.append(f"Un groupe témoin existe (« {controls[0]} ») : test A/B, après vérification que les groupes se ressemblent.")
+    control, how = (m["control"], "choix") if m.get("control") else guess_control(df, g)
+    if control is not None and m.get("randomized", True):
+        why = {"nom": "son nom", "taille": "c'est un groupe nettement plus petit, comme souvent un témoin",
+               "choix": "vous l'avez indiqué"}[how]
+        reasons.append(f"Groupe témoin : « {control} » ({why}). Test A/B, après vérification que les groupes se ressemblent.")
         comp = ["iv"] if m.get("opened") else []
-        return {"situation": "clients", "principale": "ab", "temoin": controls[0], "complements": comp, "raisons": reasons}
-    reasons.append("Pas de témoin tiré au sort : on compare des clients semblables (score de propension).")
+        return {"situation": "clients", "principale": "ab", "temoin": control, "complements": comp, "raisons": reasons}
+    if control is None and len(values) >= 2 and m.get("randomized", True):
+        ref = sorted(values, key=str)[0]
+        reasons.append("Aucun groupe témoin : on compare les offres entre elles (laquelle fait le mieux), "
+                       "pas leur effet par rapport à « rien ».")
+        return {"situation": "clients", "principale": "ab", "temoin": ref, "complements": [], "sans_temoin": True,
+                "raisons": reasons}
+    reasons.append("Pas de tirage au sort : on compare des clients semblables (score de propension).")
     return {"situation": "clients", "principale": "ipw", "complements": [], "raisons": reasons}
 
 
@@ -135,6 +168,27 @@ def run(df, m, design, covariates=()):
         out["effet"] = propensity_weighting(d, target, "_t", list(covariates))
         if out["effet"]["part_clients_comparables"] < 0.8:
             out["alertes"].append("Beaucoup de clients exposés n'ont pas d'équivalent non exposé : résultat fragile.")
+    elif design["principale"] == "offres":
+        metric = m.get("margin") or m.get("revenue") or m.get("converted")
+        d = df.rename(columns={m["group"]: "_g", m["zone"]: "_z", m["date"]: "_t", metric: "_y"})
+        d["_g"] = d["_g"].astype(str)
+        ref = sorted(d["_g"].unique())[0]
+        res = smf.ols(f"_y ~ C(_g, Treatment('{ref}')) + C(_t)", data=d).fit(cov_type="cluster", cov_kwds={"groups": d["_z"]})
+        ci = res.conf_int()
+        rows = [{"offre": ref, "ecart_vs_reference": 0.0, "ic_bas": 0.0, "ic_haut": 0.0, "p_value": None,
+                 "moyenne": d.loc[d["_g"] == ref, "_y"].mean()}]
+        for name in res.params.index:
+            if name.startswith("C(_g"):
+                offer = name.split("[T.")[1].rstrip("]")
+                rows.append({"offre": offer, "ecart_vs_reference": res.params[name], "ic_bas": ci.loc[name, 0],
+                             "ic_haut": ci.loc[name, 1], "p_value": res.pvalues[name],
+                             "moyenne": d.loc[d["_g"] == offer, "_y"].mean()})
+        out["offres"] = pd.DataFrame(rows).sort_values("moyenne", ascending=False)
+        out["indicateur"] = metric
+        out["alertes"].append("Sans groupe témoin, on sait quelle offre fait le mieux, pas combien chacune "
+                              "rapporte par rapport à ne rien faire.")
+        if d["_z"].nunique() < 20:
+            out["alertes"].append(f"Seulement {d['_z'].nunique()} zones : les fourchettes sont larges.")
     else:
         d = df.copy()
         d["_t"] = pd.to_datetime(d[m["date"]]) if not pd.api.types.is_numeric_dtype(d[m["date"]]) else d[m["date"]]

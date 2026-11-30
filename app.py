@@ -14,7 +14,7 @@ from copilot.targeting import uplift_scores, targeting_curve
 from copilot.methods_extra import (regression_adjusted, complier_effect, regression_discontinuity,
                                    synthetic_control, counterfactual_series, propensity_weighting)
 from copilot.advisor import advise
-from copilot.auto import guess_columns, detect_design, run as auto_run
+from copilot.auto import guess_columns, detect_design, guess_control, run as auto_run
 from adapters.maison_atlas import load_orders, LAUNCH
 
 st.set_page_config(page_title="Campaign Decision Copilot", layout="wide")
@@ -129,7 +129,8 @@ case = st.sidebar.radio("Campagne à analyser",
                          "Hillstrom : vraie campagne e-mail, 64 000 clients",
                          "Newsletter Ramadan : sans groupe témoin",
                          "Assistant : quelle méthode pour ma campagne ?"])
-st.sidebar.markdown("**Méthode choisie par l'outil**")
+if not case.startswith("Assistant"):
+    st.sidebar.markdown("**Méthode choisie par l'outil**")
 
 if case.startswith("Importer"):
     st.sidebar.info("Chargez un fichier : l'outil reconnaît la situation et choisit la méthode.")
@@ -174,11 +175,20 @@ if case.startswith("Importer"):
     st.subheader("3. Ce que l'outil reconnaît")
     design = detect_design(data, m)
     if design["situation"] == "clients":
-        randomized = st.radio("Les groupes ont-ils été tirés au sort ?", ["Oui", "Non", "Je ne sais pas"],
+        a_, b_ = st.columns(2)
+        randomized = a_.radio("Les groupes ont-ils été tirés au sort ?", ["Oui", "Non", "Je ne sais pas"],
                               key=f"rnd|{source}") != "Non"
+        gcol = m.get("group") or m.get("exposed")
+        guessed, _ = guess_control(data, gcol)
+        options = list(map(str, data[gcol].dropna().unique())) + ["Aucun témoin"]
+        default = options.index(str(guessed)) if guessed is not None else len(options) - 1
+        pick = b_.selectbox("Quel groupe est le témoin ?", options, index=default, key=f"ctrl|{source}",
+                            help="Proposé par l'outil d'après le nom ou la taille des groupes ; corrigez si besoin.")
         m["randomized"] = randomized
+        if pick != "Aucun témoin":
+            m["control"] = data[gcol].dropna().unique()[options.index(pick)]
         design = detect_design(data, m)
-    names = {"ab": "Test A/B", "ipw": "Score de propension", "did": "Différence de différences",
+    names = {"ab": "Test A/B", "ipw": "Score de propension", "offres": "Comparaison des offres entre zones", "did": "Différence de différences",
              "its": "Série contrefactuelle", "synth": "Contrôle synthétique", "event": "Étude d'événement",
              "iv": "Effet sur les ouvreurs (variable instrumentale)", "uplift": "Ciblage par uplift"}
     for r_ in design["raisons"]:
@@ -203,6 +213,15 @@ if case.startswith("Importer"):
             iv = res["effet_ouvreurs"]
             st.markdown(f"Effet sur ceux qui ont vraiment vu le message : **{100 * iv['effet_sur_exposes']:+.1f} points** "
                         f"[{100 * iv['ic_bas']:.1f} ; {100 * iv['ic_haut']:.1f}] ({100 * iv['taux_exposition']:.0f} % d'ouverture).")
+    elif design["principale"] == "offres":
+        o = res["offres"]
+        best = o.iloc[0]
+        st.markdown(f"Meilleure offre : **{best['offre']}** ({res['indicateur']} moyen : {best['moyenne']:.2f}).")
+        st.plotly_chart(ci_chart([{"label": f"Offre {r.offre}", "effet": r.ecart_vs_reference, "ic_bas": r.ic_bas,
+                                   "ic_haut": r.ic_haut} for r in o.itertuples()],
+                                 f"Écart avec l'offre {o.sort_values('offre').iloc[0]['offre']}, à semaine égale",
+                                 res["indicateur"]), use_container_width=True)
+        st.dataframe(o.round(3), use_container_width=True)
     elif design["principale"] == "ipw":
         e = res["effet"]
         a_, b_ = st.columns(2)
