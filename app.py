@@ -12,6 +12,7 @@ from copilot.targeting import uplift_scores, targeting_curve
 from copilot.methods_extra import (regression_adjusted, complier_effect, regression_discontinuity,
                                    synthetic_control, counterfactual_series, propensity_weighting)
 from copilot.advisor import advise
+from copilot.auto import guess_columns, detect_design, run as auto_run
 from adapters.maison_atlas import load_orders, LAUNCH
 
 st.set_page_config(page_title="Campaign Decision Copilot", layout="wide")
@@ -97,13 +98,116 @@ st.title("Campaign Decision Copilot")
 st.caption("Mesurer l'effet réel d'une campagne, comprendre ce qu'elle a vraiment rapporté, décider de la suite.")
 
 case = st.sidebar.radio("Campagne à analyser",
-                        ["Réveil Atlas : clients tirés au sort", "Look Complet : pilote régional",
+                        ["Importer mes données",
+                         "Réveil Atlas : clients tirés au sort", "Look Complet : pilote régional",
                          "Hillstrom : vraie campagne e-mail, 64 000 clients",
                          "Newsletter Ramadan : sans groupe témoin",
                          "Assistant : quelle méthode pour ma campagne ?"])
 st.sidebar.markdown("**Méthode choisie par l'outil**")
 
-if case.startswith("Réveil"):
+if case.startswith("Importer"):
+    st.sidebar.info("Chargez un fichier : l'outil reconnaît la situation et choisit la méthode.")
+    st.subheader("1. Vos données")
+    examples = {"Aucun": None, "Exemple : clients tirés au sort (Réveil Atlas)": "data/exemple_clients.csv",
+                "Exemple : villes pilotes et témoins (Look Complet)": "data/exemple_zones.csv",
+                "Exemple : ventes quotidiennes sans témoin (newsletter)": "data/exemple_serie.csv",
+                "Exemple : vraie campagne e-mail (Hillstrom)": "data/hillstrom.csv"}
+    up = st.file_uploader("Fichier CSV ou Excel", type=["csv", "xlsx"])
+    ex = st.selectbox("… ou un fichier d'exemple", list(examples))
+    if up is not None:
+        data = pd.read_excel(up) if up.name.endswith("xlsx") else pd.read_csv(up)
+    elif examples[ex]:
+        data = pd.read_csv(examples[ex])
+    else:
+        st.stop()
+    st.dataframe(data.head(), use_container_width=True)
+
+    st.subheader("2. Le rôle de chaque colonne")
+    st.caption("L'outil propose un rôle pour chaque colonne ; corrigez si besoin.")
+    guess = guess_columns(data)
+    roles = {"group": "Groupe (offre / témoin)", "exposed": "Exposé à la campagne (oui/non)", "date": "Date ou période",
+             "zone": "Zone (région, magasin)", "converted": "A acheté (0/1)", "revenue": "Chiffre d'affaires",
+             "margin": "Marge", "opened": "A ouvert / cliqué"}
+    cols = ["—"] + list(data.columns)
+    m, grid = {}, st.columns(4)
+    for i, (role, label) in enumerate(roles.items()):
+        pick = grid[i % 4].selectbox(label, cols, index=cols.index(guess[role]) if role in guess else 0, key=role)
+        if pick != "—":
+            m[role] = pick
+    if not (m.get("group") or m.get("exposed")):
+        st.info("Indiquez au moins la colonne de groupe ou d'exposition.")
+        st.stop()
+    others = [c for c in data.columns if c not in m.values() and pd.api.types.is_numeric_dtype(data[c])
+              and data[c].nunique() > 2]
+    covs = st.multiselect("Caractéristiques des clients avant la campagne (pour vérifier ou corriger)", others,
+                          default=others[:4])
+
+    st.subheader("3. Ce que l'outil reconnaît")
+    design = detect_design(data, m)
+    if design["situation"] == "clients":
+        randomized = st.radio("Les groupes ont-ils été tirés au sort ?", ["Oui", "Non", "Je ne sais pas"]) != "Non"
+        m["randomized"] = randomized
+        design = detect_design(data, m)
+    names = {"ab": "Test A/B", "ipw": "Score de propension", "did": "Différence de différences",
+             "its": "Série contrefactuelle", "synth": "Contrôle synthétique", "event": "Étude d'événement",
+             "iv": "Effet sur les ouvreurs (variable instrumentale)", "uplift": "Ciblage par uplift"}
+    for r_ in design["raisons"]:
+        st.markdown(f"- {r_}")
+    st.success(f"Méthode principale : **{names[design['principale']]}**"
+               + (f" · compléments : {', '.join(names[c] for c in design['complements'])}" if design["complements"] else ""))
+    if design["principale"] == "its":
+        event = st.checkbox("Un événement (fêtes, Ramadan, soldes, rentrée) a eu lieu pendant la campagne")
+
+    st.subheader("4. Résultats")
+    res = auto_run(data, m, design, covariates=tuple(covs))
+    for a in res["alertes"]:
+        st.warning(a)
+    if design["principale"] == "ab":
+        e = res["effets"]
+        conv = e[e["indicateur"] == "taux de conversion"]
+        st.plotly_chart(ci_chart([{"label": r.groupe, "effet": 100 * r.effet, "ic_bas": 100 * r.ic_bas,
+                                   "ic_haut": 100 * r.ic_haut} for r in conv.itertuples()],
+                                 "Conversion en plus par rapport au témoin", "points"), use_container_width=True)
+        st.dataframe(e.round(3), use_container_width=True)
+        if "effet_ouvreurs" in res:
+            iv = res["effet_ouvreurs"]
+            st.markdown(f"Effet sur ceux qui ont vraiment vu le message : **{100 * iv['effet_sur_exposes']:+.1f} points** "
+                        f"[{100 * iv['ic_bas']:.1f} ; {100 * iv['ic_haut']:.1f}] ({100 * iv['taux_exposition']:.0f} % d'ouverture).")
+    elif design["principale"] == "ipw":
+        e = res["effet"]
+        a_, b_ = st.columns(2)
+        a_.metric("Comparaison naïve", f"{e['comparaison_naive']:+.3f}")
+        b_.metric("Entre clients comparables", f"{e['effet']:+.3f}", help=f"IC 95 % : {e['ic_bas']:.3f} à {e['ic_haut']:.3f}")
+    elif design["principale"] == "did":
+        e, stdy = res["effet"], res["etude"]
+        st.markdown(f"Effet : **{e['effet']:+.2f}** par zone et par période [{e['ic_bas']:.2f} ; {e['ic_haut']:.2f}], "
+                    f"p = {e['p_value']:.3f}.")
+        fig = go.Figure(go.Scatter(x=stdy["periode"], y=stdy["ecart"], mode="markers+lines", line=dict(color=TEAL),
+                                   error_y=dict(type="data", symmetric=False, array=stdy["ic_haut"] - stdy["ecart"],
+                                                arrayminus=stdy["ecart"] - stdy["ic_bas"], color=GREY)))
+        fig.add_hline(y=0, line_dash="dot", line_color=GREY)
+        fig.update_layout(title="Écart zones touchées − zones témoins, période par période", height=320,
+                          plot_bgcolor="white", margin=dict(t=40, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+        if "sensibilite" in res:
+            sv = res["sensibilite"]
+            st.markdown(f"Sans les périodes inhabituelles : {sv['sans']['effet']:+.2f} "
+                        f"[{sv['sans']['ic_bas']:.2f} ; {sv['sans']['ic_haut']:.2f}].")
+    else:
+        e, sr = res["effet"], res["serie"]
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=sr["periode"], y=sr["reel"], name="Réel", line=dict(color=CORAL)))
+        fig.add_trace(go.Scatter(x=sr["periode"], y=sr["prevu"], name="Prévu sans campagne", line=dict(color=NAVY, dash="dash")))
+        fig.update_layout(height=320, plot_bgcolor="white", margin=dict(t=10, b=10))
+        st.plotly_chart(fig, use_container_width=True)
+        st.markdown(f"Écart cumulé : **{e['effet_cumule']:+,.0f}** [{e['ic_bas']:,.0f} ; {e['ic_haut']:,.0f}], "
+                    f"soit {100 * e['effet_relatif']:+.1f} %.".replace(",", " "))
+        if event:
+            st.error("Un événement a eu lieu pendant la campagne : sans groupe de comparaison, impossible de séparer "
+                     "son effet de celui de la campagne. Ajoutez une série non touchée (clients non abonnés, autre "
+                     "région) ou gardez un groupe témoin la prochaine fois.")
+
+elif case.startswith("Réveil"):
     st.sidebar.info("Les clients ont été tirés au sort entre offres et témoin → **test A/B**.")
     df = load_case("ab")
     budget = st.sidebar.number_input("Budget de création (MAD)", value=25000, step=1000)
